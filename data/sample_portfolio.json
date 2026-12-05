@@ -1,0 +1,115 @@
+{
+  "bonds": [
+    {
+      "bond_id": "SYNTH-FIXED-30360",
+      "bond_type": "FIXED",
+      "business_day_convention": "UNADJUSTED",
+      "coupon_rate": 0.0575,
+      "day_count": "30/360",
+      "frequency": 2,
+      "issue_date": "2024-01-15",
+      "maturity_date": "2031-01-15",
+      "yield": 0.0615
+    },
+    {
+      "bond_id": "SYNTH-FIXED-ICMA-STUB",
+      "bond_type": "FIXED",
+      "business_day_convention": "UNADJUSTED",
+      "clean_price": 102.45,
+      "coupon_rate": 0.0625,
+      "day_count": "ACT/ACT ICMA",
+      "eom": true,
+      "frequency": 2,
+      "issue_date": "2025-03-10",
+      "maturity_date": "2030-06-30"
+    },
+    {
+      "bond_id": "SYNTH-EURO-30E360",
+      "bond_type": "FIXED",
+      "business_day_convention": "MODIFIED_FOLLOWING",
+      "coupon_rate": 0.048,
+      "day_count": "30E/360",
+      "frequency": 1,
+      "holidays": [
+        "2027-07-01",
+        "2028-07-03"
+      ],
+      "issue_date": "2024-07-01",
+      "maturity_date": "2029-07-01",
+      "yield": 0.051
+    },
+    {
+      "bond_id": "SYNTH-ZERO-ACT365F",
+      "bond_type": "ZERO_COUPON",
+      "coupon_rate": 0.0,
+      "day_count": "ACT/365F",
+      "frequency": 2,
+      "issue_date": "2025-07-01",
+      "maturity_date": "2032-07-01",
+      "yield": 0.054
+    },
+    {
+      "amortization_schedule": [
+        {
+          "payment_date": "2027-01-01",
+          "principal_amount": 25.0
+        },
+        {
+          "payment_date": "2028-01-01",
+          "principal_amount": 25.0
+        }
+      ],
+      "bond_id": "SYNTH-AMORT-ACT360",
+      "bond_type": "AMORTISING",
+      "clean_price": 101.25,
+      "coupon_rate": 0.072,
+      "day_count": "ACT/360",
+      "frequency": 4,
+      "issue_date": "2025-01-01",
+      "maturity_date": "2029-01-01"
+    },
+    {
+      "bond_id": "SYNTH-CALLABLE-ISDA",
+      "bond_type": "CALLABLE",
+      "call_schedule": [
+        {
+          "call_date": "2028-07-01",
+          "call_price": 101.5
+        },
+        {
+          "call_date": "2030-07-01",
+          "call_price": 100.5
+        }
+      ],
+      "clean_price": 105.8,
+      "coupon_rate": 0.078,
+      "day_count": "ACT/ACT ISDA",
+      "frequency": 2,
+      "issue_date": "2024-07-01",
+      "maturity_date": "2034-07-01"
+    },
+    {
+      "bond_id": "SYNTH-CURVE-PRICED",
+      "bond_type": "FIXED",
+      "coupon_rate": 0.055,
+      "day_count": "ACT/365F",
+      "frequency": 2,
+      "issue_date": "2025-07-01",
+      "maturity_date": "2033-07-01",
+      "z_spread": 0.0115
+    },
+    {
+      "bond_id": "SYNTH-BAD-ZERO-TIME",
+      "clean_price": 100.0,
+      "coupon_rate": 0.05,
+      "day_count": "30/360",
+      "frequency": 1,
+      "issue_date": "2025-07-31",
+      "maturity_date": "2026-07-31",
+      "settlement_date": "2026-07-30"
+    }
+  ],
+  "data_notice": "SYNTHETIC BOND PORTFOLIO FOR TESTING AND BENCHMARKING ONLY",
+  "settlement_date": "2026-07-01",
+  "synthetic": true
+}
