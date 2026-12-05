@@ -38,6 +38,21 @@ class BatchOutput:
     errors: tuple[BatchError, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedBatch:
+    """Pre-packed contiguous (N, M) cash-flow tensors for high-throughput tick re-pricing."""
+
+    orig_indices: tuple[int, ...]
+    bonds: tuple[BondSpec, ...]
+    settlement_dates: tuple[date, ...]
+    schedules: tuple[tuple[CashFlow, ...], ...]
+    amounts: np.ndarray
+    times: np.ndarray
+    freqs: np.ndarray
+    accrued: np.ndarray
+    errors: tuple[BatchError, ...]
+
+
 def _prepare_batch_rows(
     bonds: Sequence[BondSpec],
     settlement_dates: Sequence[date],
@@ -95,21 +110,175 @@ def _pack_padded_arrays(
     return amounts, times, freqs, accrued
 
 
+def prepare_batch(
+    bonds: Sequence[BondSpec],
+    settlement_dates: Sequence[date],
+) -> PreparedBatch:
+    """Validate and compile a heterogeneous portfolio into contiguous NumPy (N, M) tensors."""
+    valid_rows, errors = _prepare_batch_rows(bonds, settlement_dates)
+    if not valid_rows:
+        return PreparedBatch(
+            orig_indices=(),
+            bonds=(),
+            settlement_dates=(),
+            schedules=(),
+            amounts=np.empty((0, 0), dtype=np.float64),
+            times=np.empty((0, 0), dtype=np.float64),
+            freqs=np.empty(0, dtype=np.float64),
+            accrued=np.empty(0, dtype=np.float64),
+            errors=tuple(sorted(errors, key=lambda e: e.index)),
+        )
+
+    amounts, times, freqs, accrued = _pack_padded_arrays(valid_rows)
+    return PreparedBatch(
+        orig_indices=tuple(r[0] for r in valid_rows),
+        bonds=tuple(r[1] for r in valid_rows),
+        settlement_dates=tuple(r[2] for r in valid_rows),
+        schedules=tuple(r[3] for r in valid_rows),
+        amounts=amounts,
+        times=times,
+        freqs=freqs,
+        accrued=accrued,
+        errors=tuple(sorted(errors, key=lambda e: e.index)),
+    )
+
+
 def _eval_batch_arrays(
     amounts: np.ndarray,
     times: np.ndarray,
     freqs: np.ndarray,
     yields: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate (dirty, dp_dy, d2p_dy2) across all rows in vectorised NumPy."""
+    """Evaluate (dirty, dp_dy, d2p_dy2) across all rows using SIMD exp(log) discounting."""
     base = 1.0 + yields / freqs
-    exponents = -freqs[:, None] * times
-    disc = np.power(base[:, None], exponents)
-    pv = amounts * disc
+    neg_f_log_base = -freqs * np.log(base)
+    pv = amounts * np.exp(neg_f_log_base[:, None] * times)
+    dirty = np.sum(pv, axis=1)
+    t_pv = times * pv
+    sum_t_pv = np.sum(t_pv, axis=1)
+    dp_dy = -sum_t_pv / base
+    d2p_dy2 = (np.sum(times * t_pv, axis=1) + sum_t_pv / freqs) / (base * base)
+    return dirty, dp_dy, d2p_dy2
+
+
+def _eval_batch_price_only(
+    amounts: np.ndarray,
+    times: np.ndarray,
+    freqs: np.ndarray,
+    yields: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate (dirty, dp_dy) only for faster Newton iterations."""
+    base = 1.0 + yields / freqs
+    pv = amounts * np.exp((-freqs * np.log(base))[:, None] * times)
     dirty = np.sum(pv, axis=1)
     dp_dy = -np.sum(times * pv, axis=1) / base
-    d2p_dy2 = np.sum(times * (times + 1.0 / freqs[:, None]) * pv, axis=1) / (base * base)
-    return dirty, dp_dy, d2p_dy2
+    return dirty, dp_dy
+
+
+def price_prepared_arrays(
+    prepared: PreparedBatch,
+    yields: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure vectorised pricing kernel returning (clean, dirty, mac_dur, mod_dur, conv, dv01)."""
+    y_arr = np.asarray(yields, dtype=np.float64)
+    dirty, dp_dy, d2p_dy2 = _eval_batch_arrays(
+        prepared.amounts, prepared.times, prepared.freqs, y_arr
+    )
+    base = 1.0 + y_arr / prepared.freqs
+    clean = dirty - prepared.accrued
+    mod_dur = np.where(dirty > 0.0, -dp_dy / dirty, 0.0)
+    mac_dur = mod_dur * base
+    convexity = np.where(dirty > 0.0, d2p_dy2 / dirty, 0.0)
+    dv01 = -dp_dy * 1e-4
+    return clean, dirty, mac_dur, mod_dur, convexity, dv01
+
+
+def solve_ytm_prepared_arrays(
+    prepared: PreparedBatch,
+    prices: np.ndarray,
+    *,
+    price_type: str = "clean",
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure vectorised YTM kernel returning (ytm, clean, dirty, mac_dur, mod_dur, conv, dv01)."""
+    p_arr = np.asarray(prices, dtype=np.float64)
+    targets = p_arr + prepared.accrued if price_type == "clean" else p_arr
+    n_rows = len(targets)
+    amounts, times, freqs = prepared.amounts, prepared.times, prepared.freqs
+
+    lo = -freqs + 0.01
+    hi = np.full(n_rows, 0.5, dtype=np.float64)
+
+    p_lo, _ = _eval_batch_price_only(amounts, times, freqs, lo)
+    need_lo = (p_lo - targets) < 0.0
+    if np.any(need_lo):
+        idx_lo = np.where(need_lo)[0]
+        for _ in range(50):
+            lo[idx_lo] = 0.5 * (lo[idx_lo] - freqs[idx_lo])
+            p_sub, _ = _eval_batch_price_only(amounts[idx_lo], times[idx_lo], freqs[idx_lo], lo[idx_lo])
+            still = (p_sub - targets[idx_lo]) < 0.0
+            if not np.any(still):
+                break
+            idx_lo = idx_lo[still]
+
+    p_hi, _ = _eval_batch_price_only(amounts, times, freqs, hi)
+    need_hi = ((p_hi - targets) > 0.0) & (hi < 100.0)
+    if np.any(need_hi):
+        idx_hi = np.where(need_hi)[0]
+        for _ in range(40):
+            hi[idx_hi] = np.minimum(100.0, hi[idx_hi] * 2.0 + 0.5)
+            p_sub, _ = _eval_batch_price_only(amounts[idx_hi], times[idx_hi], freqs[idx_hi], hi[idx_hi])
+            still = ((p_sub - targets[idx_hi]) > 0.0) & (hi[idx_hi] < 100.0)
+            if not np.any(still):
+                break
+            idx_hi = idx_hi[still]
+
+    y = np.clip(np.full(n_rows, 0.05, dtype=np.float64), lo + 1e-9, hi - 1e-9)
+    converged = np.zeros(n_rows, dtype=bool)
+
+    for _ in range(max_iter):
+        active_idx = np.flatnonzero(~converged)
+        if active_idx.size == 0:
+            break
+
+        if active_idx.size == n_rows:
+            p_act, dp_act = _eval_batch_price_only(amounts, times, freqs, y)
+            fx = p_act - targets
+            lo = np.where(fx > 0.0, y, lo)
+            hi = np.where(fx <= 0.0, y, hi)
+            done = (np.abs(fx) <= tol) | (np.abs(hi - lo) <= 1e-14)
+            valid_d = (dp_act != 0.0) & np.isfinite(dp_act)
+            step = np.where(valid_d, y - fx / np.where(valid_d, dp_act, 1.0), 0.5 * (lo + hi))
+            inside = (step > lo) & (step < hi)
+            y_next = np.where(inside, step, 0.5 * (lo + hi))
+            y = np.where(done, np.where(np.abs(fx) <= tol, y, 0.5 * (lo + hi)), y_next)
+            converged |= done
+        else:
+            p_act, dp_act = _eval_batch_price_only(
+                amounts[active_idx], times[active_idx], freqs[active_idx], y[active_idx]
+            )
+            fx = p_act - targets[active_idx]
+            lo_a = np.where(fx > 0.0, y[active_idx], lo[active_idx])
+            hi_a = np.where(fx <= 0.0, y[active_idx], hi[active_idx])
+            lo[active_idx] = lo_a
+            hi[active_idx] = hi_a
+            done = (np.abs(fx) <= tol) | (np.abs(hi_a - lo_a) <= 1e-14)
+            valid_d = (dp_act != 0.0) & np.isfinite(dp_act)
+            step = np.where(valid_d, y[active_idx] - fx / np.where(valid_d, dp_act, 1.0), 0.5 * (lo_a + hi_a))
+            inside = (step > lo_a) & (step < hi_a)
+            y_next = np.where(inside, step, 0.5 * (lo_a + hi_a))
+            y[active_idx] = np.where(done, np.where(np.abs(fx) <= tol, y[active_idx], 0.5 * (lo_a + hi_a)), y_next)
+            converged[active_idx] = done
+
+    _, dp_dy, d2p_dy2 = _eval_batch_arrays(amounts, times, freqs, y)
+    base = 1.0 + y / freqs
+    clean = targets - prepared.accrued
+    mod_dur = -dp_dy / targets
+    mac_dur = mod_dur * base
+    convexity = d2p_dy2 / targets
+    dv01 = -dp_dy * 1e-4
+    return y, clean, targets, mac_dur, mod_dur, convexity, dv01
 
 
 def price_batch_from_yields(
@@ -125,7 +294,6 @@ def price_batch_from_yields(
 
     valid_rows, errors = _prepare_batch_rows(bonds, settlement_dates)
 
-    # Filter out invalid yields per row without stopping valid bonds
     filtered_rows = []
     filtered_yields: list[float] = []
     for row in valid_rows:
@@ -157,27 +325,26 @@ def price_batch_from_yields(
     convexity = np.where(dirty > 0.0, d2p_dy2 / dirty, 0.0)
     dv01 = -dp_dy * 1e-4
 
-    results: list[PricingResult] = []
-    for i, (_, bond, settle, _, _, _, _) in enumerate(filtered_rows):
-        results.append(
-            PricingResult(
-                bond_id=bond.bond_id,
-                settlement_date=settle,
-                clean_price=float(clean[i]),
-                dirty_price=float(dirty[i]),
-                accrued_interest=float(accrued[i]),
-                ytm=float(y_arr[i]),
-                ytw=float(y_arr[i]) if not bond.call_schedule else None,
-                worst_date=bond.maturity_date if not bond.call_schedule else None,
-                macaulay_duration=float(mac_dur[i]),
-                modified_duration=float(mod_dur[i]),
-                convexity=float(convexity[i]),
-                dv01=float(dv01[i]),
-            )
+    results = tuple(
+        PricingResult(
+            bond_id=bond.bond_id,
+            settlement_date=settle,
+            clean_price=float(clean[i]),
+            dirty_price=float(dirty[i]),
+            accrued_interest=float(accrued[i]),
+            ytm=float(y_arr[i]),
+            ytw=float(y_arr[i]) if not bond.call_schedule else None,
+            worst_date=bond.maturity_date if not bond.call_schedule else None,
+            macaulay_duration=float(mac_dur[i]),
+            modified_duration=float(mod_dur[i]),
+            convexity=float(convexity[i]),
+            dv01=float(dv01[i]),
         )
+        for i, (_, bond, settle, _, _, _, _) in enumerate(filtered_rows)
+    )
 
     return BatchOutput(
-        results=tuple(results),
+        results=results,
         errors=tuple(sorted(errors, key=lambda e: e.index)),
     )
 
@@ -201,7 +368,6 @@ def solve_ytm_batch(
 
     valid_rows, errors = _prepare_batch_rows(bonds, settlement_dates)
 
-    # Validate target prices independently per row
     solvable_rows = []
     dirty_targets: list[float] = []
     for row in valid_rows:
@@ -234,29 +400,36 @@ def solve_ytm_batch(
     lo = -freqs + 0.01
     hi = np.full(n_rows, 0.5, dtype=np.float64)
 
-    # Vectorised bracket expansion
-    for _ in range(50):
-        p_lo, _, _ = _eval_batch_arrays(amounts, times, freqs, lo)
-        need_lo = (p_lo - targets) < 0.0
-        if not np.any(need_lo):
-            break
-        lo = np.where(need_lo, 0.5 * (lo - freqs), lo)
+    p_lo, _ = _eval_batch_price_only(amounts, times, freqs, lo)
+    need_lo = (p_lo - targets) < 0.0
+    if np.any(need_lo):
+        idx_lo = np.where(need_lo)[0]
+        for _ in range(50):
+            lo[idx_lo] = 0.5 * (lo[idx_lo] - freqs[idx_lo])
+            p_sub, _ = _eval_batch_price_only(amounts[idx_lo], times[idx_lo], freqs[idx_lo], lo[idx_lo])
+            still = (p_sub - targets[idx_lo]) < 0.0
+            if not np.any(still):
+                break
+            idx_lo = idx_lo[still]
 
-    for _ in range(40):
-        p_hi, _, _ = _eval_batch_arrays(amounts, times, freqs, hi)
-        need_hi = ((p_hi - targets) > 0.0) & (hi < 100.0)
-        if not np.any(need_hi):
-            break
-        hi = np.where(need_hi, np.minimum(100.0, hi * 2.0 + 0.5), hi)
+    p_hi, _ = _eval_batch_price_only(amounts, times, freqs, hi)
+    need_hi = ((p_hi - targets) > 0.0) & (hi < 100.0)
+    if np.any(need_hi):
+        idx_hi = np.where(need_hi)[0]
+        for _ in range(40):
+            hi[idx_hi] = np.minimum(100.0, hi[idx_hi] * 2.0 + 0.5)
+            p_sub, _ = _eval_batch_price_only(amounts[idx_hi], times[idx_hi], freqs[idx_hi], hi[idx_hi])
+            still = ((p_sub - targets[idx_hi]) > 0.0) & (hi[idx_hi] < 100.0)
+            if not np.any(still):
+                break
+            idx_hi = idx_hi[still]
 
-    p_lo, _, _ = _eval_batch_arrays(amounts, times, freqs, lo)
-    p_hi, _, _ = _eval_batch_arrays(amounts, times, freqs, hi)
-    bracket_ok = ((p_lo - targets) >= 0.0) & ((p_hi - targets) <= 0.0)
+    p_lo_chk, _ = _eval_batch_price_only(amounts, times, freqs, lo)
+    p_hi_chk, _ = _eval_batch_price_only(amounts, times, freqs, hi)
+    bracket_ok = ((p_lo_chk - targets) >= 0.0) & ((p_hi_chk - targets) <= 0.0)
 
-    # Isolate any rows whose price cannot be bracketed
     if not np.all(bracket_ok):
-        bad_indices = np.where(~bracket_ok)[0]
-        for b_i in bad_indices:
+        for b_i in np.where(~bracket_ok)[0]:
             orig_idx, bond, *_ = solvable_rows[int(b_i)]
             errors.append(
                 BatchError(
@@ -265,54 +438,32 @@ def solve_ytm_batch(
                     reason=f"Impossible price {targets[b_i]} lies outside solvable yield domain.",
                 )
             )
-        keep_mask = bracket_ok
-        if not np.any(keep_mask):
+        if not np.any(bracket_ok):
             return BatchOutput(results=(), errors=tuple(sorted(errors, key=lambda e: e.index)))
-        solvable_rows = [r for i, r in enumerate(solvable_rows) if keep_mask[i]]
-        amounts = amounts[keep_mask]
-        times = times[keep_mask]
-        freqs = freqs[keep_mask]
-        accrued = accrued[keep_mask]
-        targets = targets[keep_mask]
-        lo = lo[keep_mask]
-        hi = hi[keep_mask]
+        solvable_rows = [r for i, r in enumerate(solvable_rows) if bracket_ok[i]]
+        amounts = amounts[bracket_ok]
+        times = times[bracket_ok]
+        freqs = freqs[bracket_ok]
+        accrued = accrued[bracket_ok]
+        targets = targets[bracket_ok]
+        lo = lo[bracket_ok]
+        hi = hi[bracket_ok]
         n_rows = len(solvable_rows)
 
-    y = np.clip(np.full(n_rows, 0.05, dtype=np.float64), lo + 1e-9, hi - 1e-9)
-    converged = np.zeros(n_rows, dtype=bool)
-
-    for _ in range(max_iter):
-        if np.all(converged):
-            break
-        active = ~converged
-        p_act, dp_act, _ = _eval_batch_arrays(
-            amounts[active], times[active], freqs[active], y[active]
-        )
-        fx = p_act - targets[active]
-
-        lo_act = np.where(fx > 0.0, y[active], lo[active])
-        hi_act = np.where(fx <= 0.0, y[active], hi[active])
-        lo[active] = lo_act
-        hi[active] = hi_act
-
-        done_now = (np.abs(fx) <= tol) | (np.abs(hi_act - lo_act) <= 1e-14)
-        valid_deriv = (dp_act != 0.0) & np.isfinite(dp_act)
-        newton_step = np.where(valid_deriv, y[active] - fx / np.where(valid_deriv, dp_act, 1.0), 0.5 * (lo_act + hi_act))
-        inside = (newton_step > lo_act) & (newton_step < hi_act)
-        y_next = np.where(inside, newton_step, 0.5 * (lo_act + hi_act))
-        y_next = np.where(done_now, np.where(np.abs(fx) <= tol, y[active], 0.5 * (lo_act + hi_act)), y_next)
-
-        y[active] = y_next
-        conv_act = converged[active]
-        conv_act = conv_act | done_now
-        converged[active] = conv_act
-
-    _, dp_dy, d2p_dy2 = _eval_batch_arrays(amounts, times, freqs, y)
-    base = 1.0 + y / freqs
-    mod_dur = -dp_dy / targets
-    mac_dur = mod_dur * base
-    convexity = d2p_dy2 / targets
-    dv01 = -dp_dy * 1e-4
+    prepared = PreparedBatch(
+        orig_indices=tuple(r[0] for r in solvable_rows),
+        bonds=tuple(r[1] for r in solvable_rows),
+        settlement_dates=tuple(r[2] for r in solvable_rows),
+        schedules=tuple(r[3] for r in solvable_rows),
+        amounts=amounts,
+        times=times,
+        freqs=freqs,
+        accrued=accrued,
+        errors=(),
+    )
+    y, clean, dirty, mac_dur, mod_dur, convexity, dv01 = solve_ytm_prepared_arrays(
+        prepared, targets, price_type="dirty", tol=tol, max_iter=max_iter
+    )
 
     results: list[PricingResult] = []
     for i, (_, bond, settle, sched, _, _, _) in enumerate(solvable_rows):
@@ -327,7 +478,7 @@ def solve_ytm_batch(
                 c_amt, c_t, _ = extract_active_cashflows(bond, settle, c_sched)
                 if c_t[-1] <= 0.0:
                     continue
-                ytc = solve_ytm_from_arrays(c_amt, c_t, float(targets[i]), bond.frequency.value)
+                ytc = solve_ytm_from_arrays(c_amt, c_t, float(dirty[i]), bond.frequency.value)
                 if ytc < ytw_val:
                     ytw_val = ytc
                     worst_dt = call_entry.call_date
@@ -336,8 +487,8 @@ def solve_ytm_batch(
             PricingResult(
                 bond_id=bond.bond_id,
                 settlement_date=settle,
-                clean_price=float(targets[i] - accrued[i]),
-                dirty_price=float(targets[i]),
+                clean_price=float(clean[i]),
+                dirty_price=float(dirty[i]),
                 accrued_interest=float(accrued[i]),
                 ytm=ytm_val,
                 ytw=ytw_val,
@@ -407,12 +558,10 @@ def price_batch_from_curve(
     dfs = curve.discount_factors_array(curve_t) * np.exp(-z_arr * curve_t)
     dirty_arr = np.sum(amounts * dfs, axis=1)
 
-    # Reuse vectorised YTM solver on the curve-implied dirty prices
     sub_bonds = [r[1] for r in curve_rows]
     sub_settles = [r[2] for r in curve_rows]
     ytm_out = solve_ytm_batch(sub_bonds, sub_settles, dirty_arr.tolist(), price_type="dirty")
 
-    # Attach z_spread to results and remap any sub-errors back to original indices
     z_by_id = {r[1].bond_id: spreads[i] for i, r in enumerate(curve_rows)}
     final_results = tuple(
         PricingResult(
