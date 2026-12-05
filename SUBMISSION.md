@@ -15,7 +15,7 @@ Institutional fixed-income desks require a deterministic, audit-grade engine tha
 4. Elasticity estimator fits log-log OLS with controls, seeded bootstrap 95% CIs, and holdout error metrics.
 5. Engine prints an aligned table and writes byte-identical sorted fixed-precision JSON.
 
-**Decision Trade-Off:** Chose pure Python 3.13 + NumPy over C++/Cython extensions to guarantee zero-compiler container reproducibility (`python:3.13-slim`, hash-locked) while achieving >170k bonds/sec in the vectorised kernel.
+**Decision Trade-Off:** Chose pure Python 3.13 + NumPy over C++/Cython extensions to guarantee zero-compiler container reproducibility (`python:3.13-slim`, hash-locked) while achieving >345k bonds/sec in the vectorised kernel.
 
 ## 3. User Interface
 The CLI (`python -m bond_engine`) offers `price` and `benchmark` subcommands (`--input`, `--curve`, `--demand`, `--output`, `--precision`). It prints a tabular portfolio summary (clean/dirty, accrued, YTM, YTW, durations, convexity, DV01, Z-spread), isolated errors, a non-causal elasticity line, and sorted JSON.
@@ -32,12 +32,12 @@ Verified across 33 automated tests (including Excel `PRICE`/`YIELD`/`DURATION`/`
 - **Edge Cases & Concurrency:** Frozen dataclasses allow lock-free horizontal sharding. Rejects `NaN`/`Inf`, impossible prices, malformed term sheets, leap-year/EOM traps, and zero time to maturity (`30/360` Jul 30→31 raises `UndefinedYieldError`).
 
 ## 6. Empirical Benchmarks & Performance Metrics
-Measured on **Windows 11 (12 CPUs), Python 3.12.10, NumPy 2.5.2** over **10,000 synthetic bonds** (`seed=42`, 2–20y tenors, mixed conventions; scalar timing sampled on 2,000 bonds, median of 5 kernel runs):
-- **Pricing (10k):** Scalar est. `1.5549 s` (`117.80 µs` p50, `378.42 µs` p95, `565.04 µs` p99); pre-compiled batch kernel `0.0587 s` (**170,235 bonds/sec**, `5.87 µs/bond`, **26.47× speedup**); cold E2E `2.1821 s`.
-- **YTM Solving (10k):** Scalar est. `14.9534 s` (`1,336.9 µs` p50, `2,782.4 µs` p95, `3,476.3 µs` p99); pre-compiled batch kernel `0.4395 s` (**22,754 bonds/sec**, `43.95 µs/bond`, **34.02× speedup**); cold E2E `9.7517 s` (`1.53×`); 250-bond micro-batch kernel `9.47 ms` p50 / `11.87 ms` p95.
+Measured inside the pinned **Docker container (`python:3.13-slim`, Python 3.13.18, NumPy 2.2.3, Linux x86_64, 12 CPUs)** over **10,000 synthetic bonds** (`seed=42`, 2–20y tenors, mixed conventions; scalar sampled on 2,000 bonds, median of 5 kernel runs):
+- **Pricing (10k):** Scalar est. `1.9404 s` (`143.50 µs` p50, `494.13 µs` p95, `797.19 µs` p99); pre-compiled batch kernel `0.0289 s` (**345,952 bonds/sec**, `2.89 µs/bond`, **67.13× speedup**); cold E2E `2.2963 s`.
+- **YTM Solving (10k):** Scalar est. `3.9347 s` (`287.86 µs` p50, `1,004.08 µs` p95, `1,780.08 µs` p99); pre-compiled batch kernel `0.1142 s` (**87,585 bonds/sec**, `11.42 µs/bond`, **34.46× speedup**); cold E2E `3.2078 s` (`1.23×`); 250-bond micro-batch kernel `3.96 ms` p50 / `7.37 ms` p95.
 
 ## 7. Trade-Off Analysis & Scalability Limits
-Dense `(N, M)` zero-padded matrices waste FLOPs when long monthly bonds (`M=360`) mix with short zeros (`M=1`), and cold schedule generation (`9.05 s` for 10k) is Python `datetime.date` / dataclass object-bound. At **10× scale (100k+ bonds)**, remediation requires: (1) tenor-bucketed or CSR sparse-ragged cash-flow arrays, (2) NumPy `datetime64[D]` vectorised schedule generation, and (3) `ProcessPoolExecutor` or Cython workers across cores.
+Dense `(N, M)` zero-padded matrices waste FLOPs when long monthly bonds (`M=360`) mix with short zeros (`M=1`), and cold schedule generation (`2.72 s` for 10k) is Python `datetime.date` / dataclass object-bound. At **10× scale (100k+ bonds)**, remediation requires: (1) tenor-bucketed or CSR sparse-ragged cash-flow arrays, (2) NumPy `datetime64[D]` vectorised schedule generation, and (3) `ProcessPoolExecutor` or Cython workers across cores.
 
 ## 8. AI Assistance Audit Log
 **Tools Used:** Antigravity IDE assistant powered by Gemini 4 Hydrogen (High).
